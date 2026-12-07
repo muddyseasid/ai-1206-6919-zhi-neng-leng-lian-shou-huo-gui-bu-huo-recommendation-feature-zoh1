@@ -111,6 +111,39 @@ class TestProbeSchemaBridge(unittest.TestCase):
                 expected_config_hash="old-stale-hash",
             )
 
+    def test_memo_cache_keys_distinguish_shelf_slot_content(self) -> None:
+        kwargs = dict(
+            cabinet_id="00419",
+            source_schema_gen="v3",
+            raw_temp_value=2.5,
+            temp_unit="C",
+            raw_humidity_pct=65.0,
+            raw_door_signal=8.0,
+            door_signal_key="door_open_freq_hr",
+            event_epoch_sec=100.0,
+        )
+        full = self.bridge.bridge_record(
+            shelf_slots=[{"stock_qty": 12, "capacity": 12, "sales_2h": 0.0}], **kwargs
+        )
+        # Same telemetry and timestamp but restocked shelves must not reuse the
+        # cached fill-ratio/sales aggregates from the earlier call.
+        empty = self.bridge.bridge_record(
+            shelf_slots=[{"stock_qty": 0, "capacity": 12, "sales_2h": 9.0}], **kwargs
+        )
+        self.assertFalse(empty.cache_hit)
+        self.assertEqual(full.mean_fill_ratio, 1.0)
+        self.assertEqual(empty.mean_fill_ratio, 0.0)
+        self.assertEqual(empty.total_sales_2h, 9.0)
+        repeat = self.bridge.bridge_record(
+            shelf_slots=[{"stock_qty": 0, "capacity": 12, "sales_2h": 9.0}], **kwargs
+        )
+        self.assertTrue(repeat.cache_hit)
+
+    def test_temp_bin_for_bins_adopted_reading_with_active_edges(self) -> None:
+        self.assertEqual(self.bridge.temp_bin_for(2.4), 2)
+        self.assertEqual(self.bridge.temp_bin_for(-99.9), 0)
+        self.assertEqual(self.bridge.temp_bin_for(None), -1)
+
     def test_unsupported_schema_or_unit_raises(self) -> None:
         with self.assertRaises(ValueError):
             self.bridge.bridge_record(

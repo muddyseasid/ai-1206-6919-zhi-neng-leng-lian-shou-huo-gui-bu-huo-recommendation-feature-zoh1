@@ -12,6 +12,16 @@ from .contracts import (
     StoreBaselineRecord,
 )
 
+_TIER_LABELS = {
+    1: "tier1_primary",
+    2: "tier2_zone_peer",
+    3: "tier3_store_baseline",
+    0: "unavailable",
+}
+
+# Higher severity wins when temperature and humidity resolve at different tiers.
+_TIER_SEVERITY = {1: 1, 2: 2, 3: 3, 0: 4}
+
 
 class SensorOutageMux:
     """Arbitrates primary probe OOD rejection and Tier-1/2/3 environmental fallback."""
@@ -108,6 +118,14 @@ class SensorOutageMux:
             return False, "OOD_HUMIDITY_SPIKE"
         return True, None
 
+    def _tier_confidence(self, tier: int) -> float:
+        return {
+            1: self._policy.tier1_confidence,
+            2: self._policy.tier2_confidence,
+            3: self._policy.tier3_confidence,
+            0: 0.0,
+        }[tier]
+
     def _resolve_peer_group(
         self,
         cabinet_id: str,
@@ -115,12 +133,13 @@ class SensorOutageMux:
         cabinet_model: str,
         zone_type: str,
         store_baseline: StoreBaselineRecord | None,
-    ) -> tuple[float, float, int, bool] | None:
+    ) -> tuple[float | None, float | None, int, int, bool] | None:
+        """Aggregate healthy peer readings per signal; each peer contributes what is valid."""
         group_key = f"{zone_key}::{cabinet_model}"
         cache_key = f"{self._policy.config_hash}:{group_key}:{cabinet_id}"
         cached = self._peer_aggregate_cache.get(cache_key)
         if cached is not None:
-            return cached[0], cached[1], cached[2], True
+            return cached[0], cached[1], cached[2], cached[3], True
 
         peers = self._peer_groups.get(group_key) or ()
         valid_temps: list[float] = []
@@ -130,18 +149,20 @@ class SensorOutageMux:
                 continue
             t_ok, _ = self._is_temp_valid(peer.temp_c, zone_type, store_baseline)
             h_ok, _ = self._is_humidity_valid(peer.humidity_pct)
-            if t_ok and h_ok:
+            if t_ok:
                 valid_temps.append(peer.temp_c)
+            if h_ok:
                 valid_hums.append(peer.humidity_pct)
-        if not valid_temps:
+        if not valid_temps and not valid_hums:
             return None
         agg = (
-            round(sum(valid_temps) / len(valid_temps), 6),
-            round(sum(valid_hums) / len(valid_hums), 6),
+            round(sum(valid_temps) / len(valid_temps), 6) if valid_temps else None,
+            round(sum(valid_hums) / len(valid_hums), 6) if valid_hums else None,
             len(valid_temps),
+            len(valid_hums),
         )
         self._peer_aggregate_cache[cache_key] = agg
-        return agg[0], agg[1], agg[2], False
+        return agg[0], agg[1], agg[2], agg[3], False
 
     def resolve_probe(
         self,
@@ -155,7 +176,11 @@ class SensorOutageMux:
         event_epoch_sec: float,
         cutoff_epoch_sec: float,
     ) -> ProbeResolutionResult:
-        """Resolve temperature and humidity with OOD gating and three-tier fallback."""
+        """Resolve temperature and humidity independently with OOD gating and 3-tier fallback.
+
+        Each signal walks its own primary -> zone peer -> store baseline chain, so a
+        disconnected humidity probe never discards a healthy primary temperature.
+        """
         store_baseline = self._store_baselines.get(store_id)
         reasons: list[str] = []
         ood_rejected = False
@@ -167,16 +192,13 @@ class SensorOutageMux:
 
         t_ok, t_reason = self._is_temp_valid(primary_temp_c, zone_type, store_baseline)
         h_ok, h_reason = self._is_humidity_valid(primary_humidity_pct)
-        if t_reason:
-            reasons.append(t_reason)
-            if t_reason.startswith("OOD_"):
-                ood_rejected = True
-        if h_reason:
-            reasons.append(h_reason)
-            if h_reason.startswith("OOD_"):
-                ood_rejected = True
+        for reason in (t_reason, h_reason):
+            if reason:
+                reasons.append(reason)
+                if reason.startswith("OOD_"):
+                    ood_rejected = True
 
-        # Tier 1: Primary probe (both fresh and valid)
+        # Fast path: both signals fresh and valid on the primary probe.
         if not is_stale and t_ok and h_ok:
             return ProbeResolutionResult(
                 cabinet_id=cabinet_id,
@@ -191,9 +213,17 @@ class SensorOutageMux:
                 reason_codes=("PRIMARY_HEALTHY",),
                 peer_sample_count=0,
                 peer_cache_hit=False,
+                temp_source="tier1_primary",
+                humidity_source="tier1_primary",
+                temp_confidence=self._policy.tier1_confidence,
+                humidity_confidence=self._policy.tier1_confidence,
             )
 
-        # Tier 2: Same-zone & same-model peer cabinet average
+        peer_temp_avg: float | None = None
+        peer_hum_avg: float | None = None
+        peer_temp_count = 0
+        peer_hum_count = 0
+        peer_cache_hit = False
         peer_agg = self._resolve_peer_group(
             cabinet_id=cabinet_id,
             zone_key=zone_key,
@@ -202,54 +232,70 @@ class SensorOutageMux:
             store_baseline=store_baseline,
         )
         if peer_agg is not None:
-            peer_temp, peer_hum, peer_count, cache_hit = peer_agg
+            peer_temp_avg, peer_hum_avg, peer_temp_count, peer_hum_count, peer_cache_hit = peer_agg
+
+        def resolve_signal(
+            primary_value: float | None,
+            primary_ok: bool,
+            peer_avg: float | None,
+            baseline_value: float | None,
+        ) -> tuple[float | None, int]:
+            if not is_stale and primary_ok and primary_value is not None:
+                return round(float(primary_value), 6), 1
+            if peer_avg is not None:
+                return peer_avg, 2
+            if baseline_value is not None:
+                return round(float(baseline_value), 6), 3
+            return None, 0
+
+        temp_val, temp_tier = resolve_signal(
+            primary_temp_c,
+            t_ok,
+            peer_temp_avg,
+            None if store_baseline is None else store_baseline.baseline_temp_c,
+        )
+        hum_val, hum_tier = resolve_signal(
+            primary_humidity_pct,
+            h_ok,
+            peer_hum_avg,
+            None if store_baseline is None else store_baseline.baseline_humidity_pct,
+        )
+
+        used_tiers = {temp_tier, hum_tier}
+        if 2 in used_tiers:
             reasons.append("TIER2_PEER_FALLBACK")
-            return ProbeResolutionResult(
-                cabinet_id=cabinet_id,
-                store_id=store_id,
-                config_hash=self._policy.config_hash,
-                resolved_temp_c=peer_temp,
-                resolved_humidity_pct=peer_hum,
-                fallback_tier=2,
-                tier_label="tier2_zone_peer",
-                confidence=self._policy.tier2_confidence,
-                ood_rejected=ood_rejected,
-                reason_codes=tuple(dict.fromkeys(reasons)),
-                peer_sample_count=peer_count,
-                peer_cache_hit=cache_hit,
-            )
-
-        # Tier 3: Store quiet baseline
-        if store_baseline is not None:
+        if 3 in used_tiers:
             reasons.append("TIER3_STORE_BASELINE")
-            return ProbeResolutionResult(
-                cabinet_id=cabinet_id,
-                store_id=store_id,
-                config_hash=self._policy.config_hash,
-                resolved_temp_c=round(store_baseline.baseline_temp_c, 6),
-                resolved_humidity_pct=round(store_baseline.baseline_humidity_pct, 6),
-                fallback_tier=3,
-                tier_label="tier3_store_baseline",
-                confidence=self._policy.tier3_confidence,
-                ood_rejected=ood_rejected,
-                reason_codes=tuple(dict.fromkeys(reasons)),
-                peer_sample_count=0,
-                peer_cache_hit=False,
-            )
+        fully_unavailable = temp_tier == 0 and hum_tier == 0
+        if 0 in used_tiers:
+            reasons.append("UNAVAILABLE_OOD_REJECT")
+        if fully_unavailable:
+            ood_rejected = True
 
-        # Tier 0 / Unavailable: OOD or missing across all fallback tiers
-        reasons.append("UNAVAILABLE_OOD_REJECT")
+        overall_tier = max(used_tiers, key=lambda t: _TIER_SEVERITY[t])
+        temp_conf = self._tier_confidence(temp_tier)
+        hum_conf = self._tier_confidence(hum_tier)
+        peer_counts = []
+        if temp_tier == 2:
+            peer_counts.append(peer_temp_count)
+        if hum_tier == 2:
+            peer_counts.append(peer_hum_count)
+
         return ProbeResolutionResult(
             cabinet_id=cabinet_id,
             store_id=store_id,
             config_hash=self._policy.config_hash,
-            resolved_temp_c=None,
-            resolved_humidity_pct=None,
-            fallback_tier=0,
-            tier_label="unavailable",
-            confidence=0.0,
-            ood_rejected=True,
+            resolved_temp_c=temp_val,
+            resolved_humidity_pct=hum_val,
+            fallback_tier=overall_tier,
+            tier_label=_TIER_LABELS[overall_tier],
+            confidence=min(temp_conf, hum_conf),
+            ood_rejected=ood_rejected,
             reason_codes=tuple(dict.fromkeys(reasons)),
-            peer_sample_count=0,
-            peer_cache_hit=False,
+            peer_sample_count=max(peer_counts) if peer_counts else 0,
+            peer_cache_hit=peer_cache_hit,
+            temp_source=_TIER_LABELS[temp_tier],
+            humidity_source=_TIER_LABELS[hum_tier],
+            temp_confidence=temp_conf,
+            humidity_confidence=hum_conf,
         )

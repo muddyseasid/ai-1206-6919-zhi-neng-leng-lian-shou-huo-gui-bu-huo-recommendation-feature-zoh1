@@ -6,6 +6,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any, Mapping, Sequence
 import uuid
 
@@ -38,6 +39,54 @@ def _repo_root() -> Path:
 def load_json_file(path: str | Path) -> dict[str, Any]:
     with Path(path).open("r", encoding="utf-8") as handle:
         return dict(json.load(handle))
+
+
+class _ActiveRuleBundle:
+    """Immutable snapshot of every version-bound rule service for one policy version.
+
+    Extraction requests capture this bundle once and use it end to end, so a
+    concurrent policy publish can never mix two rule versions into one frame.
+    Publishing swaps the bundle reference atomically: in-flight requests finish
+    on the old bundle while new requests immediately see the new one.
+    """
+
+    __slots__ = (
+        "version",
+        "schema_gen",
+        "policy_tag",
+        "config_hash",
+        "dag_order",
+        "policy_payload",
+        "bridge",
+        "outage_mux",
+        "welford_stat",
+        "drift_evaluator",
+    )
+
+    def __init__(self, record: Any, baselines_data: Mapping[str, Any]) -> None:
+        payload = record.policy_payload
+        self.version = record.version
+        self.schema_gen = record.schema_gen
+        self.policy_tag = record.policy_tag
+        self.config_hash = record.config_hash
+        self.dag_order = tuple(record.dag_order)
+        self.policy_payload = payload
+        self.bridge = ProbeSchemaBridge(build_bridge_policy(payload, record.config_hash))
+        self.outage_mux = SensorOutageMux.from_baseline_dict(
+            build_outage_policy(payload, record.config_hash),
+            baselines_data,
+        )
+        self.welford_stat = ShelfWelfordStatService(
+            WelfordNormConfig(
+                eps=float(payload.get("welford_eps", 1e-8)),
+                zero_var_tol=float(payload.get("zero_var_tol", 1e-12)),
+            )
+        )
+        self.drift_evaluator = ShelfDriftEvaluator(
+            psi_warning_threshold=float(payload.get("psi_warning_threshold", 0.1)),
+            psi_alert_threshold=float(payload.get("psi_alert_threshold", 0.25)),
+            outage_fallback_alert_rate=float(payload.get("outage_fallback_alert_rate", 0.35)),
+        )
 
 
 class ColdVendingFeaturePipeline:
@@ -81,34 +130,50 @@ class ColdVendingFeaturePipeline:
             active = self.vault.ensure_initialized(self._initial_policy, actor="pipeline_init")
 
         self.stream_guard = CabinetStreamGuard()
-        self.schema_bridge = ProbeSchemaBridge(
-            build_bridge_policy(active.policy_payload, active.config_hash)
-        )
-        self.outage_mux = SensorOutageMux.from_baseline_dict(
-            build_outage_policy(active.policy_payload, active.config_hash),
-            self._baselines_data,
-        )
+        # The audit ledger is shared across versions (global hash chain); only its
+        # summary cache is policy-bound, invalidated by the vault broadcast.
         self.audit_ledger = VendingFeatAudit(self.db, active_config_hash=active.config_hash)
-        self.vault.attach_subscribers(
-            bridge=self.schema_bridge,
-            outage_mux=self.outage_mux,
-            audit=self.audit_ledger,
-        )
+        self.vault.attach_subscribers(audit=self.audit_ledger)
 
-        self.welford_stat = ShelfWelfordStatService(
-            WelfordNormConfig(
-                eps=float(active.policy_payload.get("welford_eps", 1e-8)),
-                zero_var_tol=float(active.policy_payload.get("zero_var_tol", 1e-12)),
-            )
-        )
+        # Version-bound rule services live in an atomically swapped bundle so a
+        # concurrent publish never mutates services an in-flight request is using.
+        self._bundle_lock = threading.Lock()
+        self._active_bundle = _ActiveRuleBundle(active, self._baselines_data)
+
         self.batch_packer = RestockBatchPacker()
-        self.drift_evaluator = ShelfDriftEvaluator(
-            psi_warning_threshold=float(active.policy_payload.get("psi_warning_threshold", 0.1)),
-            psi_alert_threshold=float(active.policy_payload.get("psi_alert_threshold", 0.25)),
-            outage_fallback_alert_rate=float(
-                active.policy_payload.get("outage_fallback_alert_rate", 0.35)
-            ),
-        )
+
+    @property
+    def schema_bridge(self) -> ProbeSchemaBridge:
+        return self._active_bundle.bridge
+
+    @property
+    def outage_mux(self) -> SensorOutageMux:
+        return self._active_bundle.outage_mux
+
+    @property
+    def welford_stat(self) -> ShelfWelfordStatService:
+        return self._active_bundle.welford_stat
+
+    @property
+    def drift_evaluator(self) -> ShelfDriftEvaluator:
+        return self._active_bundle.drift_evaluator
+
+    def _swap_rule_bundle(self, record: Any) -> dict[str, int]:
+        """Atomically replace the active rule bundle; returns dropped cache sizes.
+
+        Versions are monotonic, so a stale swap racing a newer publish is
+        discarded: the active bundle never moves backwards.
+        """
+        new_bundle = _ActiveRuleBundle(record, self._baselines_data)
+        with self._bundle_lock:
+            old_bundle = self._active_bundle
+            if record.version <= old_bundle.version:
+                return {"probe_schema_bridge": 0, "sensor_outage_mux": 0}
+            self._active_bundle = new_bundle
+        return {
+            "probe_schema_bridge": old_bundle.bridge.cache_size,
+            "sensor_outage_mux": old_bundle.outage_mux.peer_cache_size,
+        }
 
     def active_policy(self) -> dict[str, Any]:
         rec = self.vault.get_active_policy()
@@ -136,21 +201,20 @@ class ColdVendingFeaturePipeline:
             expected_version=expected_version,
             actor=actor,
         )
-        self.welford_stat = ShelfWelfordStatService(
-            WelfordNormConfig(
-                eps=float(report.active_record.policy_payload.get("welford_eps", 1e-8)),
-                zero_var_tol=float(report.active_record.policy_payload.get("zero_var_tol", 1e-12)),
-            )
-        )
+        cleared = self._swap_rule_bundle(report.active_record)
         return {
             "version": report.active_record.version,
             "schema_gen": report.active_record.schema_gen,
             "config_hash": report.active_record.config_hash,
             "dag_order": list(report.active_record.dag_order),
-            "invalidated_modules": list(report.invalidated_modules),
+            "invalidated_modules": [
+                "probe_schema_bridge",
+                "sensor_outage_mux",
+                "vending_feat_audit",
+            ],
             "cleared_entries": {
-                "probe_schema_bridge": report.bridge_cleared,
-                "sensor_outage_mux": report.outage_cleared,
+                "probe_schema_bridge": cleared["probe_schema_bridge"],
+                "sensor_outage_mux": cleared["sensor_outage_mux"],
                 "vending_feat_audit": report.audit_cleared,
             },
         }
@@ -166,12 +230,17 @@ class ColdVendingFeaturePipeline:
             expected_version=expected_version,
             actor=actor,
         )
+        self._swap_rule_bundle(report.active_record)
         return {
             "version": report.active_record.version,
             "schema_gen": report.active_record.schema_gen,
             "config_hash": report.active_record.config_hash,
             "parent_version": report.active_record.parent_version,
-            "invalidated_modules": list(report.invalidated_modules),
+            "invalidated_modules": [
+                "probe_schema_bridge",
+                "sensor_outage_mux",
+                "vending_feat_audit",
+            ],
         }
 
     def _build_slot_logits(self, rec: GuardedTelemetryRecord) -> tuple[float, ...]:
@@ -188,10 +257,13 @@ class ColdVendingFeaturePipeline:
         cutoff_ts: Any,
         record_audit: bool = True,
     ) -> dict[str, Any]:
-        """Execute full extraction pipeline across guard, bridge, outage mux, Welford, pack, and audit."""
-        active = self.vault.get_active_policy()
-        if active is None:
-            active = self.vault.ensure_initialized(self._initial_policy)
+        """Execute full extraction pipeline across guard, bridge, outage mux, Welford, pack, and audit.
+
+        The active rule bundle is captured once up front: every frame in this
+        response is binned and scored with exactly one policy version, even if a
+        policy publish lands while extraction is running.
+        """
+        bundle = self._active_bundle
 
         guard_summary = self.stream_guard.filter_stream(events, cutoff_ts)
         latest_records = guard_summary.latest_by_cabinet()
@@ -207,7 +279,7 @@ class ColdVendingFeaturePipeline:
 
         for cid in sorted(latest_records.keys()):
             rec = latest_records[cid]
-            bridged = self.schema_bridge.bridge_record(
+            bridged = bundle.bridge.bridge_record(
                 cabinet_id=rec.cabinet_id,
                 source_schema_gen=rec.schema_gen,
                 raw_temp_value=rec.raw_temp_value,
@@ -218,7 +290,7 @@ class ColdVendingFeaturePipeline:
                 shelf_slots=rec.shelf_slots,
                 event_epoch_sec=rec.event_epoch_sec,
             )
-            probe_res = self.outage_mux.resolve_probe(
+            probe_res = bundle.outage_mux.resolve_probe(
                 cabinet_id=rec.cabinet_id,
                 store_id=rec.store_id,
                 zone_key=rec.zone_key,
@@ -229,7 +301,7 @@ class ColdVendingFeaturePipeline:
                 event_epoch_sec=rec.event_epoch_sec,
                 cutoff_epoch_sec=rec.cutoff_epoch_sec,
             )
-            welford_vec = self.welford_stat.standardize_cabinet_shelves(
+            welford_vec = bundle.welford_stat.standardize_cabinet_shelves(
                 cabinet_id=rec.cabinet_id,
                 shelf_slots=rec.shelf_slots,
             )
@@ -260,13 +332,20 @@ class ColdVendingFeaturePipeline:
                 "zone_type": rec.zone_type,
                 "source_schema_gen": bridged.source_schema_gen,
                 "target_schema_gen": bridged.target_schema_gen,
-                "config_hash": active.config_hash,
-                "dag_order": list(active.dag_order),
+                "config_hash": bundle.config_hash,
+                "dag_order": list(bundle.dag_order),
                 "resolved_temp_c": probe_res.resolved_temp_c,
                 "resolved_humidity_pct": probe_res.resolved_humidity_pct,
                 "door_open_freq_hr": bridged.door_open_freq_hr,
-                "temp_bin_idx": bridged.temp_bin_idx,
+                "temp_bin_idx": bundle.bridge.temp_bin_for(probe_res.resolved_temp_c),
+                "raw_temp_bin_idx": bridged.temp_bin_idx,
                 "door_freq_bin_idx": bridged.door_freq_bin_idx,
+                "raw_temp_c": bridged.zone_temp_c,
+                "raw_humidity_pct": bridged.zone_humidity_pct,
+                "temp_source": probe_res.temp_source,
+                "humidity_source": probe_res.humidity_source,
+                "temp_confidence": probe_res.temp_confidence,
+                "humidity_confidence": probe_res.humidity_confidence,
                 "mean_fill_ratio": bridged.mean_fill_ratio,
                 "total_sales_2h": bridged.total_sales_2h,
                 "temp_deviation_c": temp_dev,
@@ -288,8 +367,8 @@ class ColdVendingFeaturePipeline:
                         frame_id=frame_id,
                         cabinet_id=rec.cabinet_id,
                         store_id=rec.store_id,
-                        schema_gen=active.schema_gen,
-                        config_hash=active.config_hash,
+                        schema_gen=bundle.schema_gen,
+                        config_hash=bundle.config_hash,
                         fallback_tier=probe_res.fallback_tier,
                         fallback_reason=fallback_reason,
                         truncated_future_count=trunc_count,
@@ -297,6 +376,8 @@ class ColdVendingFeaturePipeline:
                             "source_schema_gen": bridged.source_schema_gen,
                             "resolved_temp_c": probe_res.resolved_temp_c,
                             "ood_rejected": probe_res.ood_rejected,
+                            "temp_source": probe_res.temp_source,
+                            "humidity_source": probe_res.humidity_source,
                         },
                     )
                 )
@@ -309,9 +390,9 @@ class ColdVendingFeaturePipeline:
             frame["slot_attention_weights"] = list(packed.slot_attention_weights[idx])
 
         return {
-            "policy_version": active.version,
-            "schema_gen": active.schema_gen,
-            "config_hash": active.config_hash,
+            "policy_version": bundle.version,
+            "schema_gen": bundle.schema_gen,
+            "config_hash": bundle.config_hash,
             "cutoff_epoch_sec": guard_summary.cutoff_epoch_sec,
             "accepted_event_count": len(guard_summary.accepted_records),
             "truncated_future_count": len(guard_summary.truncated_future_records),

@@ -25,10 +25,14 @@
 
 ## 4. 探头三级兜底优先级与原因码表
 
+温度与湿度**各自独立**地走同一条三级兜底链：任一信号在主探头上健康（非空、非陈旧、通过 OOD 校验）即按 Tier 1 采用，互不牵连；湿度探头断连时，健康的温度读数仍以 `tier1_primary` 参与打分。帧内以 `temp_source` / `humidity_source` 分别记录温湿两路各自的来源层级，以 `temp_confidence` / `humidity_confidence` 记录各自置信度。
+
 1. **Tier 1 (`tier1_primary`)**：主探头数据非空、非陈旧（`cutoff_ts - event_ts <= max_probe_staleness_sec`）且通过温区物理范围与 Z-Score OOD 校验，置信度 `1.0`。
-2. **Tier 2 (`tier2_zone_peer`)**：主探头故障或断连时，汇总同 `zone_key::cabinet_model` 正常同型柜有效读数均值，置信度 `0.78`。
+2. **Tier 2 (`tier2_zone_peer`)**：主探头故障或断连时，汇总同 `zone_key::cabinet_model` 正常同型柜有效读数均值（温度、湿度分别按各自有效样本聚合），置信度 `0.78`。
 3. **Tier 3 (`tier3_store_baseline`)**：同片区无有效同型柜时回退至门店静默基线（`configs/cabinet_baselines.json`），置信度 `0.52`。
 4. **不可用拒判 (`unavailable`)**：三层均缺失或发生无基线 OOD 异常时返回降级拒判标识 `UNAVAILABLE_OOD_REJECT`，置信度 `0.0`。
+
+整帧 `fallback_tier` 取温湿两路中的最差层级（`unavailable` 最差），整帧 `probe_confidence` 取两路置信度的较小值。帧内 `temp_bin_idx` 必须按**实际采用的**（兜底后）温度读数分箱；被拒收的尖峰原始读数仅保留在 `raw_temp_c` / `raw_temp_bin_idx` 中供审计对照。
 
 ### 原因码清单
 

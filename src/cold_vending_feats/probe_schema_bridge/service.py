@@ -65,6 +65,34 @@ class ProbeSchemaBridge:
         self._invalidation_count += 1
         return cleared
 
+    def temp_bin_for(self, temp_c: float | None) -> int:
+        """Bin an actually-adopted (post-fallback) temperature with active policy edges."""
+        return assign_half_open_bin(temp_c, self._policy.temp_bin_edges_c)
+
+    @staticmethod
+    def _derive_slot_metrics(
+        shelf_slots: Sequence[Any],
+    ) -> tuple[list[float], float, tuple[tuple[float, float], ...]]:
+        """Derive per-slot fill ratio and sales plus a cache-key fingerprint of slot content."""
+        fill_ratios: list[float] = []
+        total_sales = 0.0
+        fingerprint: list[tuple[float, float]] = []
+        for slot in shelf_slots:
+            if hasattr(slot, "fill_ratio"):
+                fill = float(slot.fill_ratio)
+                sales = float(getattr(slot, "sales_2h", 0.0))
+            elif isinstance(slot, Mapping):
+                cap = float(slot.get("capacity", 10.0) or 10.0)
+                stk = float(slot.get("stock_qty", 0.0) or 0.0)
+                fill = max(0.0, min(1.0, stk / max(cap, 1e-9)))
+                sales = float(slot.get("sales_2h", 0.0) or 0.0)
+            else:
+                continue
+            fill_ratios.append(fill)
+            total_sales += sales
+            fingerprint.append((fill, sales))
+        return fill_ratios, total_sales, tuple(fingerprint)
+
     def _cache_key(self, payload: Mapping[str, Any]) -> str:
         canonical = json.dumps(
             {
@@ -77,6 +105,7 @@ class ProbeSchemaBridge:
                 "raw_humidity_pct": payload.get("raw_humidity_pct"),
                 "raw_door_signal": payload.get("raw_door_signal"),
                 "door_signal_key": payload.get("door_signal_key"),
+                "slot_metrics": payload.get("slot_metrics"),
             },
             sort_keys=True,
             ensure_ascii=True,
@@ -105,6 +134,7 @@ class ProbeSchemaBridge:
         if gen not in _SUPPORTED_GENS:
             raise ValueError(f"UNSUPPORTED_SCHEMA_GEN:{source_schema_gen}")
 
+        fill_ratios, total_sales, slot_fingerprint = self._derive_slot_metrics(shelf_slots)
         key = self._cache_key({
             "cabinet_id": cabinet_id,
             "schema_gen": gen,
@@ -114,7 +144,7 @@ class ProbeSchemaBridge:
             "raw_humidity_pct": raw_humidity_pct,
             "raw_door_signal": raw_door_signal,
             "door_signal_key": door_signal_key,
-            "slot_count": len(shelf_slots),
+            "slot_metrics": slot_fingerprint,
         })
         cached = self._memo.get(key)
         if cached is not None and cached.config_hash == self._policy.config_hash:
@@ -149,18 +179,6 @@ class ProbeSchemaBridge:
         humidity_pct = raw_humidity_pct
         if gen == "v1" and humidity_pct is None:
             notes.append("V1_HUMIDITY_ABSENT_DEFERRED")
-
-        fill_ratios: list[float] = []
-        total_sales = 0.0
-        for slot in shelf_slots:
-            if hasattr(slot, "fill_ratio"):
-                fill_ratios.append(float(slot.fill_ratio))
-                total_sales += float(getattr(slot, "sales_2h", 0.0))
-            elif isinstance(slot, Mapping):
-                cap = float(slot.get("capacity", 10.0) or 10.0)
-                stk = float(slot.get("stock_qty", 0.0) or 0.0)
-                fill_ratios.append(max(0.0, min(1.0, stk / max(cap, 1e-9))))
-                total_sales += float(slot.get("sales_2h", 0.0) or 0.0)
 
         mean_fill = sum(fill_ratios) / len(fill_ratios) if fill_ratios else 0.0
         temp_bin = assign_half_open_bin(temp_c, self._policy.temp_bin_edges_c)

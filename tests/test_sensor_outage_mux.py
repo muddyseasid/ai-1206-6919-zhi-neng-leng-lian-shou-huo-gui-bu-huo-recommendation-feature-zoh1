@@ -142,3 +142,74 @@ class TestSensorOutageMux(unittest.TestCase):
         )
         self.assertEqual(cleared, 1)
         self.assertEqual(self.mux.peer_cache_size, 0)
+
+    def test_humidity_outage_keeps_healthy_primary_temperature(self) -> None:
+        res = self.mux.resolve_probe(
+            cabinet_id="00419",
+            store_id="ST-0012",
+            zone_key="east-cbd",
+            cabinet_model="CV-400Pro",
+            zone_type="chilled_fresh_0_4c",
+            primary_temp_c=2.5,
+            primary_humidity_pct=None,
+            event_epoch_sec=1000.0,
+            cutoff_epoch_sec=1120.0,
+        )
+        # Healthy temperature must still participate at tier 1 instead of being
+        # dragged down to the peer fallback by the disconnected humidity probe.
+        self.assertEqual(res.temp_source, "tier1_primary")
+        self.assertEqual(res.resolved_temp_c, 2.5)
+        self.assertEqual(res.temp_confidence, 1.0)
+        self.assertEqual(res.humidity_source, "tier2_zone_peer")
+        self.assertAlmostEqual(res.resolved_humidity_pct, 64.0, places=5)
+        self.assertEqual(res.fallback_tier, 2)
+        self.assertEqual(res.confidence, 0.78)
+        self.assertFalse(res.ood_rejected)
+        self.assertIn("PRIMARY_HUMIDITY_MISSING", res.reason_codes)
+        self.assertIn("TIER2_PEER_FALLBACK", res.reason_codes)
+
+    def test_temp_spike_rejected_while_humidity_stays_primary(self) -> None:
+        res = self.mux.resolve_probe(
+            cabinet_id="00419",
+            store_id="ST-0012",
+            zone_key="east-cbd",
+            cabinet_model="CV-400Pro",
+            zone_type="chilled_fresh_0_4c",
+            primary_temp_c=-99.9,
+            primary_humidity_pct=64.0,
+            event_epoch_sec=1000.0,
+            cutoff_epoch_sec=1050.0,
+        )
+        self.assertTrue(res.ood_rejected)
+        self.assertEqual(res.temp_source, "tier2_zone_peer")
+        self.assertAlmostEqual(res.resolved_temp_c, 2.4, places=5)
+        self.assertEqual(res.humidity_source, "tier1_primary")
+        self.assertEqual(res.resolved_humidity_pct, 64.0)
+        self.assertEqual(res.fallback_tier, 2)
+        self.assertIn("OOD_PROBE_SPIKE", res.reason_codes)
+
+    def test_peer_contributes_each_healthy_signal_independently(self) -> None:
+        peers = {
+            "east-cbd::CV-400Pro": [
+                PeerProbeSample("00418", 2.2, 63.0, fresh=True),
+                PeerProbeSample("00422", 2.8, 145.0, fresh=True),  # temp ok, humidity OOD
+            ]
+        }
+        mux = SensorOutageMux(self.policy, self.baselines, peers)
+        res = mux.resolve_probe(
+            cabinet_id="00419",
+            store_id="ST-0012",
+            zone_key="east-cbd",
+            cabinet_model="CV-400Pro",
+            zone_type="chilled_fresh_0_4c",
+            primary_temp_c=None,
+            primary_humidity_pct=None,
+            event_epoch_sec=1000.0,
+            cutoff_epoch_sec=1020.0,
+        )
+        # 00422's healthy temperature still averages in despite its bad humidity.
+        self.assertAlmostEqual(res.resolved_temp_c, 2.5, places=5)
+        self.assertEqual(res.peer_sample_count, 2)
+        self.assertAlmostEqual(res.resolved_humidity_pct, 63.0, places=5)
+        self.assertEqual(res.temp_source, "tier2_zone_peer")
+        self.assertEqual(res.humidity_source, "tier2_zone_peer")

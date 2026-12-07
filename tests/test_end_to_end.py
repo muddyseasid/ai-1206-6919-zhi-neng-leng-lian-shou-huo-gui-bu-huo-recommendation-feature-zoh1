@@ -90,6 +90,163 @@ class TestColdVendingEndToEnd(unittest.TestCase):
             {"probe_schema_bridge", "sensor_outage_mux", "vending_feat_audit"},
         )
 
+    def test_frame_binning_and_sources_reflect_adopted_readings(self) -> None:
+        outage = load_json_file(_repo_root() / "sample_data" / "probe_outage_scenarios.json")
+        res = self.pipeline.extract_restock_frames(
+            events=outage["outage_cases"],
+            cutoff_ts=outage["cutoff_ts"],
+            record_audit=False,
+        )
+        by_id = {f["cabinet_id"]: f for f in res["frames"]}
+
+        spike = by_id["00419"]  # -99.9C spike rejected, peer mean ~2.37C adopted
+        self.assertTrue(spike["ood_rejected"])
+        self.assertEqual(spike["raw_temp_c"], -99.9)
+        self.assertEqual(spike["raw_temp_bin_idx"], 0)
+        self.assertEqual(spike["temp_bin_idx"], 2)  # bin of the adopted reading
+        self.assertEqual(spike["temp_source"], "tier2_zone_peer")
+        self.assertEqual(spike["humidity_source"], "tier2_zone_peer")
+
+        healthy = by_id["00905"]  # stale heartbeat: both signals on store baseline
+        self.assertEqual(healthy["temp_source"], "tier3_store_baseline")
+        self.assertEqual(healthy["humidity_source"], "tier3_store_baseline")
+
+        for frame in res["frames"]:
+            self.assertEqual(frame["config_hash"], res["config_hash"])
+
+    def test_humidity_outage_frame_keeps_primary_temp_in_scoring(self) -> None:
+        events = [{
+            "cabinet_id": "00715",
+            "store_id": "ST-0045",
+            "zone_key": "tech-park",
+            "cabinet_model": "CV-520Dual",
+            "zone_type": "bento_warm_chill_2_6c",
+            "schema_gen": "v3",
+            "event_ts": "2026-12-06T08:28:10+08:00",
+            "temp_value": 3.7,
+            "temp_unit": "C",
+            "humidity_value": "N/A",
+            "door_open_freq_hr": 14.0,
+            "shelf_slots": [
+                {"slot_id": "A1", "stock_qty": 3, "capacity": 10, "sales_2h": 6, "temp_delta_c": 0.3},
+            ],
+        }]
+        res = self.pipeline.extract_restock_frames(
+            events, "2026-12-06T08:30:00+08:00", record_audit=False
+        )
+        frame = res["frames"][0]
+        self.assertEqual(frame["temp_source"], "tier1_primary")
+        self.assertEqual(frame["resolved_temp_c"], 3.7)
+        self.assertEqual(frame["temp_confidence"], 1.0)
+        self.assertEqual(frame["humidity_source"], "tier2_zone_peer")
+        self.assertEqual(frame["fallback_tier"], 2)
+        self.assertGreater(frame["restock_urgency_score"], 0.0)
+
+    def test_inflight_extraction_keeps_snapshot_and_new_requests_use_new_version(self) -> None:
+        old_hash = self.pipeline.active_policy()["config_hash"]
+        new_policy = load_json_file(_repo_root() / "configs" / "vending_feat_policy.json")
+        new_policy["policy_tag"] = "rebin-v2"
+        new_policy["temp_bin_edges_c"] = [-20.0, 0.0, 2.0, 5.0, 15.0]
+
+        # temp 1.0C bins to 2 under the old edges and to 1 under the new edges.
+        # Fresh readings (60s old) stay on tier1 so the adopted temp is 1.0C.
+        events = [
+            {
+                "cabinet_id": f"C{i:04d}",
+                "store_id": "ST-0012",
+                "zone_key": "east-cbd",
+                "cabinet_model": "CV-400Pro",
+                "zone_type": "chilled_fresh_0_4c",
+                "schema_gen": "v3",
+                "event_ts": "2026-12-06T08:29:00+08:00",
+                "temp_value": 1.0,
+                "temp_unit": "C",
+                "humidity_value": 64.0,
+                "door_open_freq_hr": 8.0,
+                "shelf_slots": [
+                    {"slot_id": "S1", "stock_qty": 3, "capacity": 10, "sales_2h": 5},
+                ],
+            }
+            for i in range(64)
+        ]
+
+        # Hold the in-flight extraction inside the stream guard, publish mid-flight,
+        # then release: the running request must still finish on its snapshot.
+        original_filter = self.pipeline.stream_guard.filter_stream
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocking_filter(evts, cutoff):
+            entered.set()
+            self.assertTrue(release.wait(timeout=5))
+            return original_filter(evts, cutoff)
+
+        self.pipeline.stream_guard.filter_stream = blocking_filter
+        inflight: dict = {}
+
+        def run_extract():
+            inflight["res"] = self.pipeline.extract_restock_frames(
+                events, "2026-12-06T08:30:00+08:00", record_audit=False
+            )
+
+        worker = threading.Thread(target=run_extract)
+        worker.start()
+        self.assertTrue(entered.wait(timeout=5))
+        pub = self.pipeline.publish_policy(new_policy, expected_version=1, actor="race_test")
+        release.set()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+
+        res = inflight["res"]
+        self.assertEqual(res["config_hash"], old_hash)
+        self.assertEqual(len(res["frames"]), 64)
+        for frame in res["frames"]:
+            self.assertEqual(frame["config_hash"], old_hash)
+            self.assertEqual(frame["temp_bin_idx"], 2)  # old edges only, no mixing
+
+        # The very next request must immediately use the published version.
+        follow = self.pipeline.extract_restock_frames(
+            events, "2026-12-06T08:30:00+08:00", record_audit=False
+        )
+        self.assertEqual(follow["config_hash"], pub["config_hash"])
+        self.assertEqual(follow["policy_version"], 2)
+        for frame in follow["frames"]:
+            self.assertEqual(frame["config_hash"], pub["config_hash"])
+            self.assertEqual(frame["temp_bin_idx"], 1)  # new edges only
+
+    def test_rollback_swaps_rule_bundle_back(self) -> None:
+        first = self.pipeline.extract_restock_frames(
+            [{
+                "cabinet_id": "00419",
+                "store_id": "ST-0012",
+                "zone_key": "east-cbd",
+                "cabinet_model": "CV-400Pro",
+                "zone_type": "chilled_fresh_0_4c",
+                "schema_gen": "v3",
+                "event_ts": "2026-12-06T08:00:00+08:00",
+                "temp_value": 1.0,
+                "temp_unit": "C",
+                "humidity_value": 64.0,
+                "door_open_freq_hr": 8.0,
+                "shelf_slots": [{"slot_id": "S1", "stock_qty": 3, "capacity": 10, "sales_2h": 5}],
+            }],
+            "2026-12-06T08:30:00+08:00",
+            record_audit=False,
+        )
+        old_hash = first["config_hash"]
+        new_policy = load_json_file(_repo_root() / "configs" / "vending_feat_policy.json")
+        new_policy["policy_tag"] = "rebin-v2"
+        new_policy["temp_bin_edges_c"] = [-20.0, 0.0, 2.0, 5.0, 15.0]
+        self.pipeline.publish_policy(new_policy, expected_version=1, actor="race_test")
+        rb = self.pipeline.rollback_policy(target_version=1, expected_version=2, actor="race_test")
+        self.assertEqual(rb["config_hash"], old_hash)
+        self.assertEqual(
+            set(rb["invalidated_modules"]),
+            {"probe_schema_bridge", "sensor_outage_mux", "vending_feat_audit"},
+        )
+        self.assertEqual(self.pipeline.schema_bridge.active_config_hash, old_hash)
+        self.assertEqual(self.pipeline.outage_mux.active_config_hash, old_hash)
+
     def test_drift_eval_on_sample_slices(self) -> None:
         slices = load_json_file(_repo_root() / "sample_data" / "drift_eval_slices.json")
         report = self.pipeline.evaluate_drift(slices)

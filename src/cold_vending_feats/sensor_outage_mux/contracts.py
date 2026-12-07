@@ -59,3 +59,7 @@ class ProbeResolutionResult:
     reason_codes: tuple[str, ...] = field(default_factory=tuple)
     peer_sample_count: int = 0
     peer_cache_hit: bool = False
+    temp_source: str = "tier1_primary"
+    humidity_source: str = "tier1_primary"
+    temp_confidence: float = 1.0
+    humidity_confidence: float = 1.0

@@ -22,15 +22,17 @@
 |---|---|---|---|---|
 | 未来核销销量或退货事件混入特征窗口 | 补货模型在训练或线上推理时偷看未来销量标签 | 统一将混合时区转换为 UTC 纪元秒，严格执行 `event_ts <= cutoff_ts` 截断并产出穿越拦截计数 | `src/cold_vending_feats/cabinet_stream_guard/service.py` | `tests/test_cabinet_stream_guard.py::TestCabinetStreamGuard::test_future_writeoff_events_strictly_truncated` |
 | 温度开尔文大偏移或全零方差静默货道 | 平方期望相减产生负方差，或常数货道除零异常 | 采用单趟 Welford 累加 `M2`，方差下界截断并将零方差通道安全归零且标注诊断码 | `src/cold_vending_feats/shelf_welford_stat/service.py` | `tests/test_shelf_welford_stat.py::TestShelfWelfordStat::test_large_offset_and_zero_variance_stability` |
-| 探头硬件断连输出 `-99.9` 或 `185.0` 极值 | 故障极值被误当真实低温或异常温升，误导补货优先级 | 执行温区物理边界与 Z-Score 联合 OOD 拒判，再按主探头/同片区同型柜/门店基线三级降级 | `src/cold_vending_feats/sensor_outage_mux/service.py` | `tests/test_sensor_outage_mux.py::TestSensorOutageMux::test_ood_spike_rejected_and_tiered_fallback` |
+| 探头硬件断连输出 `-99.9` 或 `185.0` 极值 | 故障极值被误当真实低温或异常温升，误导补货优先级 | 执行温区物理边界与 Z-Score 联合 OOD 拒判；温度、湿度各自独立按主探头/同片区同型柜/门店基线三级降级，帧内以 `temp_source`/`humidity_source` 记录各自来源，湿度断连不再拖丢健康温度 | `src/cold_vending_feats/sensor_outage_mux/service.py` | `tests/test_sensor_outage_mux.py::TestSensorOutageMux::test_humidity_outage_keeps_healthy_primary_temperature` |
 | 货道数量不一的冷柜混合拼批推理 | 补零填充位渗入组内统计量，造成拼批与单柜输出偏差 | 仅在每行有效货道掩码内执行权重归一化与矩阵打包，屏蔽填充位置贡献 | `src/cold_vending_feats/restock_batch_pack/service.py` | `tests/test_restock_batch_pack.py::TestRestockBatchPack::test_batch_invariance_single_vs_padded_batch` |
 | 衍生特征 DAG 配置存在依赖环或并发改版 | 特征计算进入死循环，或旧版本提交覆盖当前生效策略 | 发布前执行三色 DFS 拓扑环检并返回环路路径；WAL `BEGIN IMMEDIATE` 内校验版本号 | `src/cold_vending_feats/cabinet_feat_vault/service.py` | `tests/test_cabinet_feat_vault.py::TestCabinetFeatVault::test_cycle_detection_and_wal_optimistic_lock` |
-| 契约升版或回滚后下游继续命中旧配置缓存 | 跨模块特征分箱与探头阈值错位 | 变更生效时重新计算 `config_hash`，同步触发桥接、兜底与审计三模块缓存失效 | `src/cold_vending_feats/cabinet_feat_vault/service.py` | `tests/test_end_to_end.py::TestColdVendingEndToEnd::test_policy_upgrade_invalidates_downstream_caches` |
+| 契约升版或回滚后下游继续命中旧配置缓存 | 跨模块特征分箱与探头阈值错位 | 变更生效时重新计算 `config_hash`；管线以原子换版的 `_ActiveRuleBundle` 快照整体替换桥接/兜底/统计服务（旧缓存随旧快照一并失效），审计摘要缓存由 vault 广播清理 | `src/cold_vending_feats/pipeline.py`、`src/cold_vending_feats/cabinet_feat_vault/service.py` | `tests/test_end_to_end.py::TestColdVendingEndToEnd::test_policy_upgrade_invalidates_downstream_caches` |
+| 取特征与换版并发 | 在算请求被换版打断、同一响应混用两版规则分箱与打分 | 抽取请求进入时一次性捕获当前规则快照并全程使用；发布仅原子替换快照引用，在算单按旧版一致出帧，新单立即采用新版 | `src/cold_vending_feats/pipeline.py` | `tests/test_end_to_end.py::TestColdVendingEndToEnd::test_inflight_extraction_keeps_snapshot_and_new_requests_use_new_version` |
 | 离线评估遇到空检修分组或零正样本切片 | 计算 PSI 或召回率时触发零除异常 | 对空分组显式返回 `EMPTY_COHORT`，全负样本切片返回 `NO_POSITIVE_SAMPLES` | `src/cold_vending_feats/shelf_drift_eval/service.py` | `tests/test_shelf_drift_eval.py::TestShelfDriftEval::test_empty_cohort_and_zero_positive_safe` |
 
 ## 4. 核心一致性与工程不变式
 - **时间因果一致性**：同一批事件流在任意修改 `event_ts > cutoff_ts` 未来记录后，产出的补货特征帧完全逐字段相等。
 - **批处理不变式**：任意单柜推理结果与混长短拼批推理对应切片结果的最大绝对误差严格 `< 1e-6`。
+- **单帧规则一致性**：同一响应内所有帧的分箱、兜底与补货分均来自同一份规则快照（同一 `config_hash`）；换版与取特征并发时，在算请求按其进入时的快照出帧，新请求立即使用新版本。
 - **版本单调与配置一致**：策略版本号在 SQLite WAL 事务下严格单调递增（包含回滚操作），所有下游特征计算记录绑定当前 `config_hash`。
 - **落盘原子性与台账可追溯**：审计快照先写同目录临时文件并 `flush`/`fsync`，再通过 `os.replace` 原子替换；每条台账携带前序哈希形成校验链。
 
